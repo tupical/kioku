@@ -62,3 +62,77 @@ CREATE INDEX idx_workspace_live_knowledge_active_plan_updated
 CREATE INDEX idx_workspace_live_knowledge_consolidated_scope_updated
     ON workspace_live_knowledge(workspace_id, scope, project_id, updated_at DESC)
     WHERE maturity = 'consolidated' AND superseded_by IS NULL AND retired_at IS NULL;
+
+CREATE INDEX knowledge_due ON workspace_live_knowledge(workspace_id, valid_until, knowledge_id)
+    WHERE retired_at IS NULL AND superseded_by IS NULL AND valid_until IS NOT NULL;
+
+CREATE TYPE knowledge_endpoint AS (owner text, kind text, id text, version text);
+
+CREATE TABLE knowledge_links (
+    workspace_id uuid NOT NULL,
+    link_id uuid NOT NULL,
+    dependent knowledge_endpoint NOT NULL,
+    basis knowledge_endpoint NOT NULL,
+    relation text NOT NULL CHECK (relation IN ('basis', 'mention')),
+    reason text NOT NULL CHECK (btrim(reason) <> ''),
+    created_by uuid NOT NULL,
+    created_at timestamp NOT NULL,
+    checked_by uuid NOT NULL,
+    checked_at timestamp NOT NULL,
+    PRIMARY KEY (workspace_id, link_id)
+);
+CREATE UNIQUE INDEX knowledge_link_identity ON knowledge_links
+    (workspace_id, dependent, ((basis).owner), ((basis).kind), ((basis).id), relation);
+CREATE INDEX knowledge_reverse ON knowledge_links(workspace_id, basis, link_id);
+CREATE INDEX knowledge_dependencies ON knowledge_links(workspace_id, dependent, link_id);
+
+CREATE TABLE knowledge_changes (
+    workspace_id uuid NOT NULL,
+    change_id uuid NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('replaced', 'retired', 'expired')),
+    previous_id uuid NOT NULL,
+    successor_id uuid,
+    reason text NOT NULL,
+    actor uuid,
+    changed_at timestamp NOT NULL,
+    complete boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (workspace_id, change_id),
+    UNIQUE (workspace_id, previous_id, kind),
+    FOREIGN KEY (workspace_id, previous_id) REFERENCES workspace_live_knowledge(workspace_id, knowledge_id),
+    FOREIGN KEY (workspace_id, successor_id) REFERENCES workspace_live_knowledge(workspace_id, knowledge_id),
+    CHECK ((kind = 'replaced') = (successor_id IS NOT NULL)),
+    CHECK ((kind = 'expired') = (actor IS NULL))
+);
+CREATE INDEX knowledge_pending ON knowledge_changes(workspace_id, change_id) WHERE NOT complete;
+
+CREATE TABLE knowledge_link_causes (
+    workspace_id uuid NOT NULL,
+    change_id uuid NOT NULL,
+    link_id uuid NOT NULL,
+    via_link_id uuid,
+    basis knowledge_endpoint NOT NULL,
+    closed_by uuid,
+    closed_at timestamp,
+    confirmed_basis knowledge_endpoint,
+    PRIMARY KEY (workspace_id, change_id, link_id),
+    FOREIGN KEY (workspace_id, change_id) REFERENCES knowledge_changes,
+    FOREIGN KEY (workspace_id, link_id) REFERENCES knowledge_links,
+    FOREIGN KEY (workspace_id, change_id, via_link_id) REFERENCES knowledge_link_causes,
+    CHECK ((closed_by IS NULL) = (closed_at IS NULL) AND
+           (closed_by IS NULL) = (confirmed_basis IS NULL))
+);
+CREATE INDEX knowledge_open ON knowledge_link_causes(workspace_id, link_id, change_id)
+    WHERE closed_at IS NULL;
+
+-- Finished rows remain the visited set for this change.
+CREATE TABLE knowledge_walk (
+    workspace_id uuid NOT NULL,
+    change_id uuid NOT NULL,
+    node knowledge_endpoint NOT NULL,
+    via_link_id uuid NOT NULL,
+    after_link uuid,
+    done boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (workspace_id, change_id, node),
+    FOREIGN KEY (workspace_id, change_id, via_link_id) REFERENCES knowledge_link_causes
+);
+CREATE INDEX knowledge_frontier ON knowledge_walk(workspace_id, change_id, via_link_id) WHERE NOT done;

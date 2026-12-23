@@ -5,6 +5,9 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+mod links;
+pub use links::*;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("knowledge not found")]
@@ -25,6 +28,7 @@ pub enum State {
     Superseded,
     /// A raw note cannot replace consolidated knowledge.
     Published,
+    ConfirmExistingLink(Uuid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize)]
@@ -125,12 +129,12 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Raw notes cannot replace consolidated knowledge, whoever the caller is.
+/// Returns (knowledge ID, replacement change ID). Raw notes cannot replace consolidated knowledge.
 pub async fn insert(
     conn: &mut PgConnection,
     workspace: Uuid,
     row: NewKnowledge<'_>,
-) -> Result<Uuid, Error> {
+) -> Result<(Uuid, Option<Uuid>), Error> {
     let applies_to = nonempty(row.applies_to).unwrap_or("project");
     let applicability_ref = nonempty(row.applicability_ref);
     match applies_to {
@@ -160,90 +164,125 @@ pub async fn insert(
     }
     let id = row.id.unwrap_or_else(Uuid::now_v7);
     let (scope, project) = row.scope.parts();
-    // A single statement keeps replacement atomic even on an autocommit connection.
-    let added = sqlx::query_scalar(
-        "WITH target AS (
-            SELECT series_id FROM workspace_live_knowledge
-            WHERE workspace_id=$1 AND knowledge_id=$2
-              AND retired_at IS NULL AND superseded_by IS NULL
-              AND ($12='consolidated' OR maturity='raw') FOR UPDATE
-         ), added AS (
-            INSERT INTO workspace_live_knowledge
-                (workspace_id, knowledge_id, kind, title, summary, body, scope, project_id,
-                 plan_id, run_id, maturity, created_by_account_id, created_at, updated_at, last_verified,
-                 series_id, applies_to, applicability_ref, source_kind, source_ref, source_revision,
-                 change_reason, valid_from, valid_until, confirmed_by, confirmed_at)
-            SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$14,
-                   COALESCE((SELECT series_id FROM target), $3),$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
-            WHERE $2::uuid IS NULL OR EXISTS (SELECT FROM target)
-            RETURNING knowledge_id
-         ), replaced AS (
-            UPDATE workspace_live_knowledge SET superseded_by=added.knowledge_id
-            FROM added WHERE workspace_id=$1 AND workspace_live_knowledge.knowledge_id=$2
-         )
-         SELECT knowledge_id FROM added",
-    )
-    .bind(workspace).bind(row.supersedes).bind(id)
-    .bind(row.kind).bind(row.title).bind(row.summary).bind(row.body)
-    .bind(scope).bind(project).bind(row.plan_id).bind(row.run_id)
-    .bind(row.maturity).bind(row.actor).bind(row.now)
-    .bind(applies_to).bind(applicability_ref)
-    .bind(source_kind).bind(source_ref).bind(source_revision).bind(nonempty(row.change_reason))
-    .bind(row.valid_from).bind(row.valid_until).bind(row.confirmed_by).bind(row.confirmed_at)
-    .fetch_optional(&mut *conn).await?;
-    if let Some(id) = added {
-        return Ok(id);
-    }
-    // Maturity never changes in place, so an active target here was refused as published.
-    let published = match row.supersedes {
-        Some(target) => active(conn, workspace, target)
-            .await
-            .is_ok_and(|k| k.maturity == Maturity::Consolidated),
-        None => false,
-    };
-    Err(Error::Conflict(if published {
-        State::Published
-    } else {
-        State::Inactive
-    }))
+    graph_tx(conn, workspace, async |tx| {
+        let added = sqlx::query_scalar(
+            "WITH target AS (
+                SELECT series_id FROM workspace_live_knowledge
+                WHERE workspace_id=$1 AND knowledge_id=$2
+                  AND retired_at IS NULL AND superseded_by IS NULL
+                  AND ($12='consolidated' OR maturity='raw') FOR UPDATE
+             ), added AS (
+                INSERT INTO workspace_live_knowledge
+                    (workspace_id, knowledge_id, kind, title, summary, body, scope, project_id,
+                     plan_id, run_id, maturity, created_by_account_id, created_at, updated_at, last_verified,
+                     series_id, applies_to, applicability_ref, source_kind, source_ref, source_revision,
+                     change_reason, valid_from, valid_until, confirmed_by, confirmed_at)
+                SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$14,
+                       COALESCE((SELECT series_id FROM target), $3),$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
+                WHERE $2::uuid IS NULL OR EXISTS (SELECT FROM target)
+                RETURNING knowledge_id
+             ), replaced AS (
+                UPDATE workspace_live_knowledge SET superseded_by=added.knowledge_id
+                FROM added WHERE workspace_id=$1 AND workspace_live_knowledge.knowledge_id=$2
+             )
+             SELECT knowledge_id FROM added",
+        )
+        .bind(workspace).bind(row.supersedes).bind(id)
+        .bind(row.kind).bind(row.title).bind(row.summary).bind(row.body)
+        .bind(scope).bind(project).bind(row.plan_id).bind(row.run_id)
+        .bind(row.maturity).bind(row.actor).bind(row.now)
+        .bind(applies_to).bind(applicability_ref)
+        .bind(source_kind).bind(source_ref).bind(source_revision).bind(nonempty(row.change_reason))
+        .bind(row.valid_from).bind(row.valid_until).bind(row.confirmed_by).bind(row.confirmed_at)
+        .fetch_optional(&mut *tx).await?;
+        if let Some(id) = added {
+            let change = if let Some(previous) = row.supersedes {
+                record(
+                    tx,
+                    workspace,
+                    Change {
+                        previous,
+                        successor: Some(id),
+                        reason: row.change_reason,
+                        actor: Some(row.actor),
+                        now: row.now,
+                    },
+                )
+                .await?
+            } else {
+                None
+            };
+            return Ok((id, change));
+        }
+        // Maturity never changes in place, so an active target here was refused as published.
+        let published = match row.supersedes {
+            Some(target) => active(tx, workspace, target)
+                .await
+                .is_ok_and(|k| k.maturity == Maturity::Consolidated),
+            None => false,
+        };
+        Err(Error::Conflict(if published {
+            State::Published
+        } else {
+            State::Inactive
+        }))
+    }).await
 }
 
-/// Returns the stored kind and title for the caller's audit.
+/// Returns the stored kind, title and change ID for the caller's audit.
 pub async fn retire(
     conn: &mut PgConnection,
     workspace: Uuid,
     id: Uuid,
+    actor: Uuid,
+    reason: Option<&str>,
     now: NaiveDateTime,
-) -> Result<(String, String), Error> {
-    let retired = sqlx::query_as(
-        "UPDATE workspace_live_knowledge SET retired_at=$3
-         WHERE workspace_id=$1 AND knowledge_id=$2
-           AND superseded_by IS NULL AND retired_at IS NULL RETURNING kind, title",
-    )
-    .bind(workspace)
-    .bind(id)
-    .bind(now)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(audit) = retired {
-        return Ok(audit);
-    }
-    let state = sqlx::query_scalar(
-        "SELECT retired_at IS NOT NULL FROM workspace_live_knowledge
-         WHERE workspace_id=$1 AND knowledge_id=$2",
-    )
-    .bind(workspace)
-    .bind(id)
-    .fetch_optional(conn)
-    .await?;
-    Err(match state {
-        None => Error::NotFound,
-        Some(true) => Error::Conflict(State::Retired),
-        Some(false) => Error::Conflict(State::Superseded),
+) -> Result<(String, String, Uuid), Error> {
+    graph_tx(conn, workspace, async |tx| {
+        let retired: Option<(String, String)> = sqlx::query_as(
+            "UPDATE workspace_live_knowledge SET retired_at=$3
+             WHERE workspace_id=$1 AND knowledge_id=$2
+               AND superseded_by IS NULL AND retired_at IS NULL RETURNING kind, title",
+        )
+        .bind(workspace)
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((kind, title)) = retired {
+            let change = record(
+                tx,
+                workspace,
+                Change {
+                    previous: id,
+                    successor: None,
+                    reason,
+                    actor: Some(actor),
+                    now,
+                },
+            )
+            .await?
+            .ok_or(Error::Conflict(State::Inactive))?;
+            return Ok((kind, title, change));
+        }
+        let state = sqlx::query_scalar(
+            "SELECT retired_at IS NOT NULL FROM workspace_live_knowledge
+             WHERE workspace_id=$1 AND knowledge_id=$2",
+        )
+        .bind(workspace)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Err(match state {
+            None => Error::NotFound,
+            Some(true) => Error::Conflict(State::Retired),
+            Some(false) => Error::Conflict(State::Superseded),
+        })
     })
+    .await
 }
 
-/// Stored anchors for authorization, including references no longer resolvable in Cloud.
+/// Administrative lookup for authorization and replacement, independent of the validity window.
 pub async fn active(
     conn: &mut PgConnection,
     workspace: Uuid,
@@ -260,6 +299,9 @@ pub async fn active(
     .ok_or(Error::NotFound)
 }
 
+const VALID: &str = "(valid_from IS NULL OR valid_from <= now() AT TIME ZONE 'UTC')
+         AND (valid_until IS NULL OR valid_until > now() AT TIME ZONE 'UTC')";
+
 /// Up to 100 active notes plus one lookahead row for the delivery layer.
 pub async fn read(
     conn: &mut PgConnection,
@@ -269,14 +311,14 @@ pub async fn read(
     plan: Option<&str>,
 ) -> Result<Vec<Knowledge>, Error> {
     let (scope, project) = scope.parts();
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(&format!(
         "SELECT * FROM workspace_live_knowledge
          WHERE workspace_id=$1 AND scope=$2 AND project_id IS NOT DISTINCT FROM $3
-           AND kind=ANY($4) AND retired_at IS NULL AND superseded_by IS NULL
+           AND kind=ANY($4) AND retired_at IS NULL AND superseded_by IS NULL AND {VALID}
            AND ($5::text IS NULL OR plan_id IS NULL OR plan_id=$5)
            AND (maturity='consolidated' OR plan_id=$5)
-         ORDER BY updated_at DESC, knowledge_id DESC LIMIT 101",
-    )
+         ORDER BY updated_at DESC, knowledge_id DESC LIMIT 101"
+    ))
     .bind(workspace)
     .bind(scope)
     .bind(project)
@@ -296,13 +338,13 @@ pub async fn read_plan(
     after: Option<Uuid>,
 ) -> Result<Vec<Knowledge>, Error> {
     let (scope, project) = scope.parts();
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(&format!(
         "SELECT * FROM workspace_live_knowledge
          WHERE workspace_id=$1 AND scope=$2 AND project_id IS NOT DISTINCT FROM $3
-           AND kind=ANY($4) AND retired_at IS NULL AND superseded_by IS NULL
+           AND kind=ANY($4) AND retired_at IS NULL AND superseded_by IS NULL AND {VALID}
            AND plan_id=$5 AND ($6::uuid IS NULL OR knowledge_id>$6)
-         ORDER BY knowledge_id LIMIT 101",
-    )
+         ORDER BY knowledge_id LIMIT 101"
+    ))
     .bind(workspace)
     .bind(scope)
     .bind(project)
@@ -350,7 +392,7 @@ pub async fn runtime_manifest(
         "SELECT knowledge_id, updated_at, series_id, applies_to, applicability_ref,
                 source_kind, source_ref, source_revision, change_reason,
                 valid_from, valid_until, confirmed_by, confirmed_at
-         {RUNTIME_ROWS} ORDER BY knowledge_id"
+         {RUNTIME_ROWS} AND {VALID} ORDER BY knowledge_id"
     ))
     .bind(workspace)
     .bind(scope)
@@ -368,7 +410,7 @@ pub async fn runtime_page(
 ) -> Result<Vec<Knowledge>, Error> {
     let (scope, project) = scope.parts();
     Ok(sqlx::query_as(&format!(
-        "SELECT * {RUNTIME_ROWS} AND knowledge_id=ANY($4) ORDER BY knowledge_id"
+        "SELECT * {RUNTIME_ROWS} AND {VALID} AND knowledge_id=ANY($4) ORDER BY knowledge_id"
     ))
     .bind(workspace)
     .bind(scope)

@@ -136,3 +136,52 @@ CREATE TABLE knowledge_walk (
     FOREIGN KEY (workspace_id, change_id, via_link_id) REFERENCES knowledge_link_causes
 );
 CREATE INDEX knowledge_frontier ON knowledge_walk(workspace_id, change_id, via_link_id) WHERE NOT done;
+
+CREATE TABLE knowledge_change_events (
+    seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    workspace_id uuid NOT NULL,
+    event_id uuid NOT NULL,
+    change_id uuid NOT NULL,
+    link_id uuid NOT NULL,
+    event_kind text NOT NULL CHECK (event_kind IN ('cause_opened', 'cause_closed')),
+    created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
+    UNIQUE (workspace_id, event_id),
+    FOREIGN KEY (workspace_id, change_id) REFERENCES knowledge_changes,
+    FOREIGN KEY (workspace_id, link_id) REFERENCES knowledge_links
+);
+CREATE INDEX knowledge_change_events_ws_seq
+    ON knowledge_change_events(workspace_id, seq);
+CREATE INDEX knowledge_change_events_link_seq
+    ON knowledge_change_events(workspace_id, link_id, seq);
+
+CREATE TABLE knowledge_event_watermarks (
+    workspace_id uuid PRIMARY KEY,
+    min_retained_seq bigint NOT NULL DEFAULT 0 CHECK (min_retained_seq >= 0),
+    updated_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')
+);
+
+CREATE TABLE knowledge_link_subscriptions (
+    workspace_id uuid NOT NULL,
+    subscription_id uuid NOT NULL,
+    link_id uuid NOT NULL,
+    subscriber_account_id uuid NOT NULL,
+    consumer text NOT NULL CHECK (btrim(consumer) <> ''),
+    acked_seq bigint NOT NULL DEFAULT 0 CHECK (acked_seq >= 0),
+    delivered_seq bigint NOT NULL DEFAULT 0 CHECK (delivered_seq >= 0),
+    delivery_token uuid,
+    attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    next_retry_at timestamp,
+    last_error text,
+    reconcile_required boolean NOT NULL DEFAULT false,
+    created_at timestamp NOT NULL,
+    updated_at timestamp NOT NULL,
+    revoked_at timestamp,
+    PRIMARY KEY (workspace_id, subscription_id),
+    FOREIGN KEY (workspace_id, link_id) REFERENCES knowledge_links
+);
+CREATE UNIQUE INDEX knowledge_link_sub_active
+    ON knowledge_link_subscriptions(workspace_id, link_id, subscriber_account_id, consumer)
+    WHERE revoked_at IS NULL;
+CREATE INDEX knowledge_link_sub_owner
+    ON knowledge_link_subscriptions(workspace_id, subscriber_account_id, link_id)
+    WHERE revoked_at IS NULL;

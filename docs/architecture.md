@@ -124,6 +124,26 @@ Cloud проверяет доступ к обоим концам по `dependent
 Cloud скрывает недоступные пути до выдачи причин, курсоров и счётчиков.
 Скрытая причина не позволяет повысить состояние до `current`.
 
+## Доставка событий изменений и сверка
+
+Все операции, открывающие или закрывающие причины на связях внутри `graph_tx`
+(`mark`, `inherit_causes`, `confirm_link`), в той же транзакции записывают строки
+в outbox `knowledge_change_events` с монотонным `seq` (`BIGINT IDENTITY`), устойчивым
+`event_id` (UUIDv7) и видом `cause_opened` либо `cause_closed`. Поскольку запись в
+рамках workspace сериализована через `pg_advisory_xact_lock`, порядок коммита совпадает
+с порядком `seq` без скрытых пропусков между параллельными писателями.
+
+Модуль `src/delivery.rs` предоставляет операции подписки и доставки по разрешённой связи:
+
+| Функция | Контракт |
+|---|---|
+| `subscribe`, `unsubscribe`, `subscription` | Идемпотентная регистрация, отзыв и чтение активной подписки `(workspace_id, link_id, subscriber_account_id, consumer)`. Если на связи уже есть открытые причины или журнал частично очищен (`min_retained_seq > 0`), подписка создаётся с `acked_seq = 0` и `reconcile_required = true`, иначе с текущей верхней границей `head_seq` рабочего пространства. |
+| `pull_events` | Выбирает до `limit` (1–100) событий связи строго после `after_seq` (по умолчанию `acked_seq`) с полными путями причин, признаком повторной доставки (`redelivered`) и новым `delivery_token`, сохраняя прежние `event_id` и `seq`. При пропуске (`reconcile_required`, курсор ниже `min_retained_seq` либо выше `delivered_seq` / `head_seq`) возвращает пустую страницу с `gap = true` и `reconcile_required = true`. Во время активной задержки повтора возвращает `retry_after_seconds`. |
+| `ack_delivery` | Монотонное идемпотентное подтверждение до `up_to_seq` (без `reconciled = true` не выше `delivered_seq`), сбрасывающее счётчик ошибок и время повтора; при `reconciled = true` снимает `reconcile_required`. |
+| `nack_delivery` | Увеличивает `attempt_count`, ограничивает текст ошибки и назначает экспоненциальную задержку `min(300, 2^attempt)` секунд. |
+| `reconcile_snapshot` | Выполняется в снимке `REPEATABLE READ, READ ONLY` (собственном или переданном вызывающим) и возвращает согласованные `watermark_seq`, `min_retained_seq`, `complete` и текущее состояние связи со всеми открытыми причинами и путями для двухшаговой сверки (`reconcile_snapshot` → локальная фиксация → `ack_delivery(..., reconciled = true)`). |
+| `prune_events` | Удаляет события `seq < before_seq` под `graph_tx` и продвигает `knowledge_event_watermarks.min_retained_seq`, не опережая текущий верхний `seq` рабочего пространства. |
+
 ## Автономный процесс
 
 `src/main.rs` ведёт одну stdio-сессию. Один JSON-RPC кадр занимает строку до
@@ -145,7 +165,8 @@ Cloud скрывает недоступные пути до выдачи при�
 `v1_gateway/guidance.rs` и `v1_gateway/runtime.rs`. Миграции 0010, 0039, 0048,
 0056, 0061 и 0074 принадлежат `crates/cloud-auth/migrations`.
 `schema/standalone.sql` создаёт таблицу знаний, тип `knowledge_endpoint`,
-таблицы `knowledge_links`, `knowledge_changes`, `knowledge_link_causes` и `knowledge_walk`.
+таблицы `knowledge_links`, `knowledge_changes`, `knowledge_link_causes`, `knowledge_walk`,
+`knowledge_change_events`, `knowledge_event_watermarks` и `knowledge_link_subscriptions`.
 Cloud добавит тот же тип, таблицы, ограничения и индексы миграцией cloud-auth. Ссылок на accounts
 и workspaces нет. Команда `kioku init` не обновляет существующую таблицу.
 Для чтения старых данных схема уже должна содержать новые колонки, а у всех

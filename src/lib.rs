@@ -5,7 +5,9 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+mod delivery;
 mod links;
+pub use delivery::*;
 pub use links::*;
 
 #[derive(Debug, thiserror::Error)]

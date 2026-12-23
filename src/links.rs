@@ -68,12 +68,47 @@ impl Endpoint {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, sqlx::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum Relation {
     Basis,
     Mention,
+}
+
+async fn emit_change_events(
+    conn: &mut PgConnection,
+    ws: Uuid,
+    event_kind: &str,
+    pairs: &[(Uuid, Uuid)],
+) -> Result<(), Error> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut event_ids = Vec::with_capacity(pairs.len());
+    let mut change_ids = Vec::with_capacity(pairs.len());
+    let mut link_ids = Vec::with_capacity(pairs.len());
+    for &(change_id, link_id) in pairs {
+        event_ids.push(Uuid::now_v7());
+        change_ids.push(change_id);
+        link_ids.push(link_id);
+    }
+    sqlx::query(
+        "INSERT INTO knowledge_change_events
+            (workspace_id, event_id, change_id, link_id, event_kind)
+         SELECT $1, u.event_id, u.change_id, u.link_id, $5
+         FROM UNNEST($2::uuid[], $3::uuid[], $4::uuid[])
+             WITH ORDINALITY AS u(event_id, change_id, link_id, ord)
+         ORDER BY u.ord",
+    )
+    .bind(ws)
+    .bind(&event_ids)
+    .bind(&change_ids)
+    .bind(&link_ids)
+    .bind(event_kind)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 // Acquire before row locks. SQLx queues rollback on drop, which can stall the next writer
@@ -181,23 +216,27 @@ pub async fn confirm_link(
         if old.owner != basis.owner || old.kind != basis.kind || old.id != basis.id {
             return Err(Error::Invalid("different basis"));
         }
-        let closed = sqlx::query(
+        let mut closed: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE knowledge_link_causes SET closed_by=$4, closed_at=now() AT TIME ZONE 'UTC',
                     confirmed_basis=$5
-             WHERE workspace_id=$1 AND link_id=$2 AND change_id=ANY($3) AND closed_at IS NULL",
+             WHERE workspace_id=$1 AND link_id=$2 AND change_id=ANY($3) AND closed_at IS NULL
+             RETURNING change_id",
         )
         .bind(workspace)
         .bind(link_id)
         .bind(changes)
         .bind(actor)
         .bind(basis)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if closed.rows_affected() != changes.len() as u64 {
+        if closed.len() != changes.len() {
             return Err(Error::Invalid(
                 "expected distinct open changes on this link",
             ));
         }
+        closed.sort();
+        let pairs: Vec<(Uuid, Uuid)> = closed.into_iter().map(|c| (c, link_id)).collect();
+        emit_change_events(tx, workspace, "cause_closed", &pairs).await?;
         sqlx::query(
             "UPDATE knowledge_links SET basis=$3, checked_by=$4, checked_at=now() AT TIME ZONE 'UTC'
              WHERE workspace_id=$1 AND link_id=$2",
@@ -218,7 +257,7 @@ pub async fn confirm_link(
 
 async fn inherit_causes(conn: &mut PgConnection, ws: Uuid, link: Uuid) -> Result<(), Error> {
     // Only a new (change, link) may restart a walk. Closed causes and their paths stay intact.
-    sqlx::query(
+    let changes: Vec<Uuid> = sqlx::query_scalar(
         "WITH target AS (
             SELECT dependent,basis,relation FROM knowledge_links WHERE workspace_id=$1 AND link_id=$2
          ), inherited AS (
@@ -237,14 +276,18 @@ async fn inherit_causes(conn: &mut PgConnection, ws: Uuid, link: Uuid) -> Result
             ON CONFLICT (workspace_id,change_id,node) DO UPDATE
                 SET via_link_id=EXCLUDED.via_link_id, after_link=NULL, done=false
             RETURNING change_id
+         ), reopened AS (
+            UPDATE knowledge_changes SET complete=false
+            WHERE workspace_id=$1 AND change_id IN (SELECT change_id FROM queued)
          )
-         UPDATE knowledge_changes SET complete=false
-         WHERE workspace_id=$1 AND change_id IN (SELECT change_id FROM queued)",
+         SELECT change_id FROM inherited ORDER BY change_id",
     )
     .bind(ws)
     .bind(link)
-    .execute(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let pairs: Vec<(Uuid, Uuid)> = changes.into_iter().map(|c| (c, link)).collect();
+    emit_change_events(conn, ws, "cause_opened", &pairs).await?;
     Ok(())
 }
 
@@ -267,7 +310,7 @@ async fn mark(
     let node = cursor.map_or(root, |c| &c.node);
     let via = cursor.map(|c| c.via_link_id);
     let after = cursor.and_then(|c| c.after_link).unwrap_or_default();
-    Ok(sqlx::query_as(
+    let (count, cursor, more, marked): (i64, Option<Uuid>, bool, Vec<Uuid>) = sqlx::query_as(
         "WITH batch AS MATERIALIZED (
             SELECT link_id, dependent, relation FROM knowledge_links
             WHERE workspace_id=$1 AND basis=$3 AND link_id > $5
@@ -291,7 +334,9 @@ async fn mark(
                   AND a.link_id=knowledge_walk.via_link_id AND a.closed_at IS NOT NULL)
          )
          SELECT count(*), (SELECT link_id FROM page ORDER BY link_id DESC LIMIT 1),
-                EXISTS (SELECT FROM batch OFFSET $6) AND $6 IS NOT NULL FROM page",
+                EXISTS (SELECT FROM batch OFFSET $6) AND $6 IS NOT NULL,
+                COALESCE(ARRAY(SELECT link_id FROM marked ORDER BY link_id), ARRAY[]::uuid[])
+         FROM page",
     )
     .bind(ws)
     .bind(change)
@@ -300,8 +345,11 @@ async fn mark(
     .bind(after)
     .bind(limit)
     .bind(root)
-    .fetch_one(conn)
-    .await?)
+    .fetch_one(&mut *conn)
+    .await?;
+    let pairs: Vec<(Uuid, Uuid)> = marked.into_iter().map(|id| (change, id)).collect();
+    emit_change_events(conn, ws, "cause_opened", &pairs).await?;
+    Ok((count, cursor, more))
 }
 
 async fn finish(conn: &mut PgConnection, ws: Uuid, change: Uuid) -> Result<bool, Error> {
@@ -366,7 +414,7 @@ pub(crate) async fn record(
     Ok(Some(change))
 }
 
-fn check_limit(limit: i64) -> Result<(), Error> {
+pub(crate) fn check_limit(limit: i64) -> Result<(), Error> {
     if !(1..=100).contains(&limit) {
         return Err(Error::Invalid("expected limit 1..100"));
     }
@@ -478,7 +526,7 @@ pub async fn pending(conn: &mut PgConnection, workspace: Uuid) -> Result<Option<
     .await?)
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct Hop {
     #[sqlx(rename = "hop_id")]
     pub link_id: Uuid,
@@ -488,7 +536,7 @@ pub struct Hop {
     pub project_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct Cause {
     pub change_id: Uuid,
     pub kind: String,
@@ -503,7 +551,7 @@ pub struct Cause {
     pub path: Vec<Hop>,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct Link {
     pub link_id: Uuid,
     pub dependent: Endpoint,

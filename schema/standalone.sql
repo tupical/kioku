@@ -1,6 +1,7 @@
 -- Standalone bootstrap only. Cloud migrations belong to cloud-auth.
 CREATE TABLE workspace_live_knowledge (
     knowledge_id          UUID PRIMARY KEY,
+    series_id             UUID NOT NULL,
     workspace_id          UUID NOT NULL,
     kind                  TEXT NOT NULL,
     title                 TEXT NOT NULL,
@@ -18,6 +19,23 @@ CREATE TABLE workspace_live_knowledge (
     retired_at            TIMESTAMP,
     maturity              TEXT NOT NULL DEFAULT 'consolidated',
     owner_account_id      UUID,
+    applies_to            TEXT NOT NULL DEFAULT 'project',
+    applicability_ref     TEXT,
+    source_kind           TEXT,
+    source_ref            TEXT,
+    source_revision       TEXT,
+    change_reason         TEXT,
+    valid_from            TIMESTAMP,
+    valid_until           TIMESTAMP,
+    confirmed_by          UUID,
+    confirmed_at          TIMESTAMP,
+    CHECK (applies_to IN ('project', 'direction', 'industry')),
+    CHECK (applies_to = 'project' OR
+           (applicability_ref IS NOT NULL AND applicability_ref ~ '[^[:space:]]')),
+    CHECK (source_kind IN ('git', 'url', 'observation', 'unknown')),
+    CHECK (source_kind IS NOT NULL OR (source_ref IS NULL AND source_revision IS NULL)),
+    CHECK (valid_until > valid_from),
+    CHECK ((confirmed_by IS NULL) = (confirmed_at IS NULL)),
     CONSTRAINT workspace_live_knowledge_scope_check
         CHECK (scope IN ('workspace', 'project')),
     CONSTRAINT workspace_live_knowledge_scope_project_check

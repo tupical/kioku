@@ -21,12 +21,28 @@ cargo run --locked
 | Инструмент | Аргументы |
 |---|---|
 | `kioku_status` | `{}` |
-| `kioku_write` | `scope`, `kind`, `title`, `summary`. Опционально `body`, `project_id`, `plan_id`, `run_id`, `supersedes` (UUID) |
+| `kioku_write` | `scope`, `kind`, `title`, `summary`. Опционально `body`, `project_id`, `plan_id`, `run_id`, `supersedes` (UUID) и поля редакции ниже |
 | `kioku_read` | `scope`, `kinds` (массив), `budget`. Опционально `project_id`, `plan_id` |
 | `kioku_retire` | `id` (UUID) |
 | `kioku_history` | `id` (UUID любой записи цепочки), `budget` |
 
 Для `scope=project` нужен `project_id`, для `workspace` он запрещён. Запись всегда `raw`. Для последующего чтения через `kioku_read` передайте одинаковый `plan_id` в обоих вызовах. Без плана черновик будет доступен по ID в истории. Инструменты записи и снятия возвращают `knowledge_id`.
+
+## Редакции и применимость
+
+У каждой редакции свой `knowledge_id` (в выдаче `id`). Общий `series_id` равен ID первой редакции. При замене передайте в `supersedes` ID текущей активной редакции. Kioku перенесёт `series_id` автоматически. Остальные признаки задаются для каждой редакции отдельно.
+
+Внутри workspace доступ определяют `scope` и `project_id`. Применимость не даёт доступа к другим проектам. `plan_id` и `run_id` служат фильтрами выборки. Например, отраслевое знание с `scope=project` остаётся в указанном проекте.
+
+| Опциональные поля `kioku_write` | Правила |
+|---|---|
+| `applies_to`, `applicability_ref` | Для `project` (по умолчанию) ссылка необязательна. Для `direction` и `industry` нужна непустая ссылка на направление или отрасль. |
+| `source_kind`, `source_ref`, `source_revision` | Ссылка и версия источника требуют указать тип `git`, `url`, `observation` или `unknown`. |
+| `change_reason` | Причина изменения. |
+| `valid_from`, `valid_until` | Можно указать одну границу. Если указаны обе, конец должен быть позже начала. |
+| `confirmed_by`, `confirmed_at` | UUID подтвердившего и время подтверждения указываются вместе. |
+
+Даты редакции передавайте в RFC3339 с часовым поясом. `kioku_read` и `kioku_history` возвращают их в UTC с суффиксом `Z`. Пустые значения полей редакции считаются пропущенными. Ошибки проверки этих полей возвращаются с `isError: true`.
 
 Пример аргументов двух последовательных вызовов `kioku_write` и `kioku_read`
 

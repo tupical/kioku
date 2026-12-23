@@ -76,6 +76,16 @@ fn note() -> NewKnowledge<'static> {
         run_id: None,
         maturity: Maturity::Consolidated,
         supersedes: None,
+        applies_to: None,
+        applicability_ref: None,
+        source_kind: None,
+        source_ref: None,
+        source_revision: None,
+        change_reason: None,
+        valid_from: None,
+        valid_until: None,
+        confirmed_by: None,
+        confirmed_at: None,
         now: Utc::now().naive_utc(),
     }
 }
@@ -111,12 +121,25 @@ async fn lifecycle() {
             .unwrap(),
             second
         );
+        let reviewer = Uuid::now_v7();
+        let from = "2026-01-01T00:00:00".parse().unwrap();
+        let until = "2026-02-01T00:00:00".parse().unwrap();
         let third = insert(
             &mut conn,
             ws,
             NewKnowledge {
                 supersedes: Some(second),
                 title: "Последнее",
+                applies_to: Some("direction"),
+                applicability_ref: Some("ops"),
+                source_kind: Some("git"),
+                source_ref: Some("repo"),
+                source_revision: Some("abc123"),
+                change_reason: Some("review"),
+                valid_from: Some(from),
+                valid_until: Some(until),
+                confirmed_by: Some(reviewer),
+                confirmed_at: Some(from),
                 ..note()
             },
         )
@@ -134,6 +157,21 @@ async fn lifecycle() {
             .await
             .unwrap();
         assert_eq!(ids(&live), [third]);
+        let check_revision = |row: &Knowledge| {
+            assert_eq!(row.series_id, first);
+            assert_eq!(row.applies_to, "direction");
+            assert_eq!(row.applicability_ref.as_deref(), Some("ops"));
+            assert_eq!(row.source_kind.as_deref(), Some("git"));
+            assert_eq!(row.source_ref.as_deref(), Some("repo"));
+            assert_eq!(row.source_revision.as_deref(), Some("abc123"));
+            assert_eq!(row.change_reason.as_deref(), Some("review"));
+            assert_eq!(row.valid_from, Some(from));
+            assert_eq!(row.valid_until, Some(until));
+            assert_eq!(row.confirmed_by, Some(reviewer));
+            assert_eq!(row.confirmed_at, Some(from));
+        };
+        check_revision(&live[0]);
+        check_revision(&active(&mut conn, ws, third).await.unwrap());
         let now = note().now;
         assert_eq!(
             retire(&mut conn, ws, third, now).await.unwrap(),
@@ -162,10 +200,128 @@ async fn lifecycle() {
         for id in [first, second, third] {
             let chain = history(&mut conn, ws, id).await.unwrap();
             assert_eq!(ids(&chain), [first, second, third]);
+            assert!(chain.iter().all(|row| row.series_id == first));
+            assert_eq!(chain[0].applies_to, "project");
+            assert_eq!(chain[0].applicability_ref, None);
+            check_revision(&chain[2]);
             assert_eq!(chain[0].superseded_by, Some(second));
             assert_eq!(chain[1].superseded_by, Some(third));
             assert!(chain[2].retired_at.is_some());
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revision_validation_and_defaults() {
+    isolated(|Db { mut conn, ws, .. }| async move {
+        let now = note().now;
+        for applies_to in ["direction", "industry"] {
+            for applicability_ref in [None, Some(""), Some(" \t")] {
+                let row = NewKnowledge {
+                    applies_to: Some(applies_to),
+                    applicability_ref,
+                    ..note()
+                };
+                assert!(matches!(
+                    insert(&mut conn, ws, row).await,
+                    Err(Error::Invalid(_))
+                ));
+            }
+        }
+        for row in [
+            NewKnowledge {
+                applies_to: Some("workspace"),
+                ..note()
+            },
+            NewKnowledge {
+                source_kind: Some("file"),
+                ..note()
+            },
+            NewKnowledge {
+                source_ref: Some("repo"),
+                ..note()
+            },
+            NewKnowledge {
+                source_revision: Some("abc"),
+                source_kind: Some(" "),
+                ..note()
+            },
+            NewKnowledge {
+                confirmed_by: Some(Uuid::now_v7()),
+                ..note()
+            },
+            NewKnowledge {
+                confirmed_at: Some(now),
+                ..note()
+            },
+            NewKnowledge {
+                valid_from: Some(now),
+                valid_until: Some(now),
+                ..note()
+            },
+            NewKnowledge {
+                valid_from: Some(now),
+                valid_until: Some(now - chrono::Duration::seconds(1)),
+                ..note()
+            },
+        ] {
+            assert!(matches!(
+                insert(&mut conn, ws, row).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        let id = insert(
+            &mut conn,
+            ws,
+            NewKnowledge {
+                applies_to: Some("project"),
+                applicability_ref: Some(" "),
+                source_kind: Some(""),
+                source_ref: Some(" "),
+                source_revision: Some(""),
+                change_reason: Some("\n"),
+                valid_until: Some(now),
+                ..note()
+            },
+        )
+        .await
+        .unwrap();
+        let saved = active(&mut conn, ws, id).await.unwrap();
+        assert_eq!(saved.applies_to, "project");
+        assert!(saved.applicability_ref.is_none());
+        assert!(saved.source_kind.is_none() && saved.source_ref.is_none());
+        assert!(saved.source_revision.is_none() && saved.change_reason.is_none());
+        assert!(saved.valid_from.is_none() && saved.valid_until.is_some());
+
+        // An existing row after backfilling only the mandatory series ID.
+        let old = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO workspace_live_knowledge
+             (workspace_id, knowledge_id, series_id, kind, title,
+              created_by_account_id, created_at, updated_at)
+             VALUES ($1,$2,$2,'decision','legacy',$3,$4,$4)",
+        )
+        .bind(ws)
+        .bind(old)
+        .bind(note().actor)
+        .bind(now)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let rows = read(&mut conn, ws, Scope::Workspace, &["decision".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&rows), [old]);
+        let row = &rows[0];
+        assert_eq!(row.series_id, old);
+        assert_eq!(row.applies_to, "project");
+        assert!(row.applicability_ref.is_none() && row.source_kind.is_none());
+        assert!(row.source_ref.is_none() && row.source_revision.is_none());
+        assert!(
+            row.change_reason.is_none() && row.valid_from.is_none() && row.valid_until.is_none()
+        );
+        assert!(row.confirmed_by.is_none() && row.confirmed_at.is_none());
     })
     .await;
 }
@@ -188,7 +344,9 @@ async fn competing_replacements() {
             (Ok(_), Err(Error::Conflict(State::Inactive)))
                 | (Err(Error::Conflict(State::Inactive)), Ok(_))
         ));
-        assert_eq!(history(&mut conn, ws, id).await.unwrap().len(), 2);
+        let chain = history(&mut conn, ws, id).await.unwrap();
+        assert_eq!(chain.len(), 2);
+        assert!(chain.iter().all(|row| row.series_id == id));
         assert_eq!(
             read(&mut conn, ws, PROJECT, &["decision".into()], None)
                 .await
@@ -253,12 +411,11 @@ async fn workspace_isolation() {
 }
 
 #[tokio::test]
-async fn caller_rollback_and_cloud_demotion() {
+async fn caller_rollback_and_published_protection() {
     isolated(|Db { mut conn, ws, .. }| async move {
         let id = insert(&mut conn, ws, note()).await.unwrap();
-        let mut tx = conn.begin().await.unwrap();
-        let raw = insert(
-            &mut tx,
+        let demotion = insert(
+            &mut conn,
             ws,
             NewKnowledge {
                 supersedes: Some(id),
@@ -266,16 +423,28 @@ async fn caller_rollback_and_cloud_demotion() {
                 ..note()
             },
         )
+        .await;
+        assert!(matches!(demotion, Err(Error::Conflict(State::Published))));
+        assert_eq!(active(&mut conn, ws, id).await.unwrap().superseded_by, None);
+        let mut tx = conn.begin().await.unwrap();
+        let next = insert(
+            &mut tx,
+            ws,
+            NewKnowledge {
+                supersedes: Some(id),
+                ..note()
+            },
+        )
         .await
         .unwrap();
         assert_eq!(
             history(&mut tx, ws, id).await.unwrap()[0].superseded_by,
-            Some(raw)
+            Some(next)
         );
         tx.rollback().await.unwrap();
         assert_eq!(active(&mut conn, ws, id).await.unwrap().superseded_by, None);
         assert!(matches!(
-            history(&mut conn, ws, raw).await,
+            history(&mut conn, ws, next).await,
             Err(Error::NotFound)
         ));
         let err = insert(
@@ -298,7 +467,17 @@ async fn caller_rollback_and_cloud_demotion() {
 async fn scope_plan_and_runtime() {
     isolated(|Db { mut conn, ws, .. }| async move {
         let kinds = ["decision".into()];
-        let common = insert(&mut conn, ws, note()).await.unwrap();
+        let common = insert(
+            &mut conn,
+            ws,
+            NewKnowledge {
+                applies_to: Some("industry"),
+                applicability_ref: Some("other"),
+                ..note()
+            },
+        )
+        .await
+        .unwrap();
         let another = insert(
             &mut conn,
             ws,
@@ -325,6 +504,8 @@ async fn scope_plan_and_runtime() {
             NewKnowledge {
                 plan_id: Some("a"),
                 run_id: Some("run"),
+                applies_to: Some("direction"),
+                applicability_ref: Some("other"),
                 maturity: Maturity::Raw,
                 ..note()
             },
@@ -392,32 +573,46 @@ async fn scope_plan_and_runtime() {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(
-            ids(&read_plan(&mut conn, ws, PROJECT, &kinds, "a", None)
-                .await
-                .unwrap()),
-            [local, raw]
-        );
+        let plan = read_plan(&mut conn, ws, PROJECT, &kinds, "a", None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&plan), [local, raw]);
+        assert_eq!(plan[1].applies_to, "direction");
+        assert_eq!(plan[1].series_id, raw);
         assert_eq!(
             ids(&read_plan(&mut conn, ws, PROJECT, &kinds, "a", Some(local))
                 .await
                 .unwrap()),
             [raw]
         );
+        let run_only = insert(
+            &mut conn,
+            ws,
+            NewKnowledge {
+                run_id: Some("run"),
+                applies_to: Some("industry"),
+                applicability_ref: Some("other"),
+                ..note()
+            },
+        )
+        .await
+        .unwrap();
         let manifest = runtime_manifest(&mut conn, ws, PROJECT).await.unwrap();
         assert_eq!(manifest.len(), 1);
-        assert_eq!(manifest[0].0, common);
-        assert_eq!(
-            ids(&runtime_page(
-                &mut conn,
-                ws,
-                PROJECT,
-                &[raw, local, log, common, global, orphan]
-            )
-            .await
-            .unwrap()),
-            [common]
-        );
+        assert_eq!(manifest[0].id, common);
+        assert_eq!(manifest[0].series_id, common);
+        assert_eq!(manifest[0].applies_to, "industry");
+        let page = runtime_page(
+            &mut conn,
+            ws,
+            PROJECT,
+            &[raw, local, log, common, global, orphan, run_only],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&page), [common]);
+        assert_eq!(page[0].applicability_ref.as_deref(), Some("other"));
+        assert_eq!(page[0].updated_at, manifest[0].updated_at);
     })
     .await;
 }
@@ -513,6 +708,22 @@ async fn stdio_lifecycle_and_budget() {
         );
         let mut write = json!({"scope":"workspace","kind":"decision","title":"я".repeat(160),
             "summary":"Образец","body":"ё".repeat(400),"plan_id":"a"});
+        for invalid in [
+            json!({"applies_to":"direction"}),
+            json!({"applies_to":"industry","applicability_ref":"  "}),
+            json!({"source_ref":"repo"}),
+            json!({"valid_from":"2026-01-01"}),
+            json!({"valid_until":false}),
+            json!({"confirmed_by":"invalid"}),
+            json!({"confirmed_at":"2026-01-01T00:00:00Z"}),
+        ] {
+            let mut args = write.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            let reply = s.request("tools/call", json!({"name":"kioku_write","arguments":args}));
+            assert_eq!(reply["result"]["isError"], true);
+        }
         let first = s.call("kioku_write", write.clone());
         assert_eq!(first["maturity"], "raw");
         let mut filter = json!({"scope":"workspace","kinds":["decision"],"budget":65536});
@@ -522,6 +733,8 @@ async fn stdio_lifecycle_and_budget() {
         assert_eq!(read["untrusted"], true);
         assert_eq!(read["truncated"], false);
         assert_eq!(read["items"][0]["id"], first["knowledge_id"]);
+        assert_eq!(read["items"][0]["series_id"], first["knowledge_id"]);
+        assert_eq!(read["items"][0]["applies_to"], "project");
         for budget in [256, read.to_string().len() - 1] {
             filter["budget"] = json!(budget);
             let small = s.call("kioku_read", filter.clone());
@@ -529,8 +742,24 @@ async fn stdio_lifecycle_and_budget() {
             assert_eq!(small["truncated"], true);
             assert_eq!(small["items"], json!([]));
         }
+        let mut metadata = json!({
+            "applies_to":"industry","applicability_ref":"energy",
+            "source_kind":"git","source_ref":"repo","source_revision":"abc123",
+            "change_reason":"review","valid_from":"2026-01-01T03:00:00+03:00",
+            "valid_until":"2026-02-01T00:00:00Z","confirmed_by":Uuid::now_v7(),
+            "confirmed_at":"2026-01-02T00:00:00.123456Z"
+        });
+        write
+            .as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object().unwrap().clone());
+        metadata["valid_from"] = json!("2026-01-01T00:00:00Z");
         write["supersedes"] = first["knowledge_id"].clone();
         let second = s.call("kioku_write", write);
+        filter["budget"] = json!(65536);
+        let updated = s.call("kioku_read", filter);
+        assert_eq!(updated["items"][0]["id"], second["knowledge_id"]);
+        assert_eq!(updated["items"][0]["series_id"], first["knowledge_id"]);
         s.call("kioku_retire", json!({"id":second["knowledge_id"]}));
         let h = s.call(
             "kioku_history",
@@ -539,6 +768,12 @@ async fn stdio_lifecycle_and_budget() {
         assert_eq!(h["untrusted"], true);
         assert_eq!(h["items"][0]["superseded_by"], second["knowledge_id"]);
         assert!(h["items"][1]["retired_at"].is_string());
+        assert_eq!(h["items"][1]["series_id"], first["knowledge_id"]);
+        for (key, expected) in metadata.as_object().unwrap() {
+            assert_eq!(&updated["items"][0][key], expected);
+            assert_eq!(h["items"][0][key], read["items"][0][key]);
+            assert_eq!(&h["items"][1][key], expected);
+        }
         let small = s.call(
             "kioku_history",
             json!({"id":first["knowledge_id"],"budget":256}),
@@ -559,6 +794,7 @@ async fn stdio_rejects_demotion_and_overrides() {
             "title":"Raw","summary":"test","supersedes":id});
         for (k, v) in [
             ("workspace_id", json!(Uuid::now_v7())),
+            ("series_id", json!(Uuid::now_v7())),
             ("workspace", json!(db.ws)),
             ("actor", json!(db.ws)),
             ("maturity", json!("consolidated")),

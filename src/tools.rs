@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use kioku::{Error, Knowledge, Maturity, NewKnowledge, Scope};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
@@ -32,6 +32,7 @@ pub fn list(configured: bool) -> Value {
         let scope = json!({"type":"string","enum":["workspace","project"],"description":"project requires project_id; workspace forbids it"});
         let text = json!({"type":"string","minLength":1});
         let id = json!({"type":"string","format":"uuid"});
+        let date = json!({"type":"string","format":"date-time"});
         let budget = json!({"type":"integer","minimum":256,"maximum":65536});
         let kind = json!({"type":"string","enum":KINDS});
         tools.extend([
@@ -42,6 +43,11 @@ pub fn list(configured: bool) -> Value {
             json!({"name":"kioku_write","description":"Write a raw note. Only raw notes can be replaced.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["scope","kind","title","summary"],
                 "properties":{"scope":scope,"project_id":text,"plan_id":text,"run_id":text,"supersedes":id,"kind":kind,
+                "applies_to":{"type":"string","enum":["project","direction","industry"],"default":"project"},
+                "applicability_ref":{"type":"string","description":"Required for direction and industry"},
+                "source_kind":{"type":"string","enum":["git","url","observation","unknown"]},
+                "source_ref":{"type":"string"},"source_revision":{"type":"string"},"change_reason":{"type":"string"},
+                "valid_from":date,"valid_until":date,"confirmed_by":id,"confirmed_at":date,
                 "title":{"type":"string","minLength":1,"maxLength":TITLE_MAX},
                 "summary":{"type":"string","minLength":1,"maxLength":SUMMARY_MAX},
                 "body":{"type":"string","maxLength":BODY_MAX}}}}),
@@ -146,6 +152,23 @@ impl Store {
                 {
                     return None;
                 }
+                let field = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let date = |key| {
+                    field(key)
+                        .map(DateTime::parse_from_rfc3339)
+                        .transpose()
+                        .map(|time| time.map(|t| t.naive_utc()))
+                };
+                let (Ok(valid_from), Ok(valid_until), Ok(confirmed_at)) = (
+                    date("valid_from"),
+                    date("valid_until"),
+                    date("confirmed_at"),
+                ) else {
+                    return Some(Err(Error::Invalid("expected RFC3339 timestamp")));
+                };
+                let Ok(confirmed_by) = field("confirmed_by").map(str::parse).transpose() else {
+                    return Some(Err(Error::Invalid("expected confirmed_by UUID")));
+                };
                 self.write(NewKnowledge {
                     id: None,
                     actor: self.actor,
@@ -156,6 +179,16 @@ impl Store {
                     body: body.trim(),
                     plan_id: plan,
                     run_id: args["run_id"].as_str(),
+                    applies_to: field("applies_to"),
+                    applicability_ref: field("applicability_ref"),
+                    source_kind: field("source_kind"),
+                    source_ref: field("source_ref"),
+                    source_revision: field("source_revision"),
+                    change_reason: field("change_reason"),
+                    valid_from,
+                    valid_until,
+                    confirmed_by,
+                    confirmed_at,
                     supersedes: args["supersedes"]
                         .as_str()
                         .map(str::parse)
@@ -171,6 +204,10 @@ impl Store {
     }
 }
 
+fn tool_result(result: Value) -> Value {
+    json!({"isError":result.get("error").is_some(),"content":[{"type":"text","text":result.to_string()}]})
+}
+
 pub async fn call(store: &mut Option<Store>, params: &Value) -> Option<Value> {
     let name = params["name"].as_str()?;
     let empty = json!({});
@@ -182,7 +219,23 @@ pub async fn call(store: &mut Option<Store>, params: &Value) -> Option<Value> {
         .find(|t| t["name"] == name)?;
     for (key, value) in args.as_object()? {
         let spec = tool["inputSchema"]["properties"].get(key)?;
-        if spec["type"] == "string" {
+        if matches!(
+            key.as_str(),
+            "applies_to"
+                | "applicability_ref"
+                | "source_kind"
+                | "source_ref"
+                | "source_revision"
+                | "change_reason"
+                | "valid_from"
+                | "valid_until"
+                | "confirmed_by"
+                | "confirmed_at"
+        ) {
+            if value.as_str().is_none_or(|s| s.contains('\0')) {
+                return Some(tool_result(json!({"error":"Invalid revision field"})));
+            }
+        } else if spec["type"] == "string" {
             let s = value.as_str()?;
             if s.contains('\0') || (key != "body" && s.trim().is_empty()) {
                 return None;
@@ -198,7 +251,5 @@ pub async fn call(store: &mut Option<Store>, params: &Value) -> Option<Value> {
             .await?
             .unwrap_or_else(|e| json!({"error":e.to_string()}))
     };
-    Some(
-        json!({"isError":result.get("error").is_some(),"content":[{"type":"text","text":result.to_string()}]}),
-    )
+    Some(tool_result(result))
 }

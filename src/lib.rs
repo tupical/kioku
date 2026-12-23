@@ -11,6 +11,8 @@ pub enum Error {
     NotFound,
     #[error("knowledge conflict: {0:?}")]
     Conflict(State),
+    #[error("invalid knowledge: {0}")]
+    Invalid(&'static str),
     #[error("knowledge storage failure")]
     Storage(#[from] sqlx::Error),
 }
@@ -21,6 +23,8 @@ pub enum State {
     Inactive,
     Retired,
     Superseded,
+    /// A raw note cannot replace consolidated knowledge.
+    Published,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize)]
@@ -59,7 +63,26 @@ pub struct NewKnowledge<'a> {
     pub run_id: Option<&'a str>,
     pub maturity: Maturity,
     pub supersedes: Option<Uuid>,
+    pub applies_to: Option<&'a str>,
+    pub applicability_ref: Option<&'a str>,
+    pub source_kind: Option<&'a str>,
+    pub source_ref: Option<&'a str>,
+    pub source_revision: Option<&'a str>,
+    pub change_reason: Option<&'a str>,
+    pub valid_from: Option<NaiveDateTime>,
+    pub valid_until: Option<NaiveDateTime>,
+    pub confirmed_by: Option<Uuid>,
+    pub confirmed_at: Option<NaiveDateTime>,
     pub now: NaiveDateTime,
+}
+
+fn serialize_utc<S: serde::Serializer>(
+    time: &Option<NaiveDateTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    time.as_ref()
+        .map(NaiveDateTime::and_utc)
+        .serialize(serializer)
 }
 
 #[derive(Debug, sqlx::FromRow, Serialize)]
@@ -82,28 +105,76 @@ pub struct Knowledge {
     pub last_verified: NaiveDateTime,
     pub superseded_by: Option<Uuid>,
     pub retired_at: Option<NaiveDateTime>,
+    pub series_id: Uuid,
+    pub applies_to: String,
+    pub applicability_ref: Option<String>,
+    pub source_kind: Option<String>,
+    pub source_ref: Option<String>,
+    pub source_revision: Option<String>,
+    pub change_reason: Option<String>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub valid_from: Option<NaiveDateTime>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub valid_until: Option<NaiveDateTime>,
+    pub confirmed_by: Option<Uuid>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub confirmed_at: Option<NaiveDateTime>,
 }
 
-/// Known Cloud defect (K2): raw may supersede consolidated. The standalone
-/// writer checks the target's maturity in a repeatable-read transaction before calling this function.
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Raw notes cannot replace consolidated knowledge, whoever the caller is.
 pub async fn insert(
     conn: &mut PgConnection,
     workspace: Uuid,
     row: NewKnowledge<'_>,
 ) -> Result<Uuid, Error> {
+    let applies_to = nonempty(row.applies_to).unwrap_or("project");
+    let applicability_ref = nonempty(row.applicability_ref);
+    match applies_to {
+        "direction" | "industry" if applicability_ref.is_none() => {
+            return Err(Error::Invalid("applicability_ref required"));
+        }
+        "project" | "direction" | "industry" => {}
+        _ => return Err(Error::Invalid("unsupported applies_to")),
+    }
+    let source_kind = nonempty(row.source_kind);
+    let source_ref = nonempty(row.source_ref);
+    let source_revision = nonempty(row.source_revision);
+    match source_kind {
+        None if source_ref.is_some() || source_revision.is_some() => {
+            return Err(Error::Invalid("source_kind required"));
+        }
+        None | Some("git" | "url" | "observation" | "unknown") => {}
+        _ => return Err(Error::Invalid("unsupported source_kind")),
+    }
+    if matches!((row.valid_from, row.valid_until), (Some(from), Some(until)) if until <= from) {
+        return Err(Error::Invalid("valid_until must be after valid_from"));
+    }
+    if row.confirmed_by.is_some() != row.confirmed_at.is_some() {
+        return Err(Error::Invalid(
+            "confirmed_by and confirmed_at must be supplied together",
+        ));
+    }
     let id = row.id.unwrap_or_else(Uuid::now_v7);
     let (scope, project) = row.scope.parts();
     // A single statement keeps replacement atomic even on an autocommit connection.
-    sqlx::query_scalar(
+    let added = sqlx::query_scalar(
         "WITH target AS (
-            SELECT knowledge_id FROM workspace_live_knowledge
+            SELECT series_id FROM workspace_live_knowledge
             WHERE workspace_id=$1 AND knowledge_id=$2
-              AND retired_at IS NULL AND superseded_by IS NULL FOR UPDATE
+              AND retired_at IS NULL AND superseded_by IS NULL
+              AND ($12='consolidated' OR maturity='raw') FOR UPDATE
          ), added AS (
             INSERT INTO workspace_live_knowledge
                 (workspace_id, knowledge_id, kind, title, summary, body, scope, project_id,
-                 plan_id, run_id, maturity, created_by_account_id, created_at, updated_at, last_verified)
-            SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$14
+                 plan_id, run_id, maturity, created_by_account_id, created_at, updated_at, last_verified,
+                 series_id, applies_to, applicability_ref, source_kind, source_ref, source_revision,
+                 change_reason, valid_from, valid_until, confirmed_by, confirmed_at)
+            SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$14,
+                   COALESCE((SELECT series_id FROM target), $3),$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
             WHERE $2::uuid IS NULL OR EXISTS (SELECT FROM target)
             RETURNING knowledge_id
          ), replaced AS (
@@ -116,8 +187,25 @@ pub async fn insert(
     .bind(row.kind).bind(row.title).bind(row.summary).bind(row.body)
     .bind(scope).bind(project).bind(row.plan_id).bind(row.run_id)
     .bind(row.maturity).bind(row.actor).bind(row.now)
-    .fetch_optional(conn).await?
-    .ok_or(Error::Conflict(State::Inactive))
+    .bind(applies_to).bind(applicability_ref)
+    .bind(source_kind).bind(source_ref).bind(source_revision).bind(nonempty(row.change_reason))
+    .bind(row.valid_from).bind(row.valid_until).bind(row.confirmed_by).bind(row.confirmed_at)
+    .fetch_optional(&mut *conn).await?;
+    if let Some(id) = added {
+        return Ok(id);
+    }
+    // Maturity never changes in place, so an active target here was refused as published.
+    let published = match row.supersedes {
+        Some(target) => active(conn, workspace, target)
+            .await
+            .is_ok_and(|k| k.maturity == Maturity::Consolidated),
+        None => false,
+    };
+    Err(Error::Conflict(if published {
+        State::Published
+    } else {
+        State::Inactive
+    }))
 }
 
 /// Returns the stored kind and title for the caller's audit.
@@ -230,15 +318,39 @@ const RUNTIME_ROWS: &str = "FROM workspace_live_knowledge
            AND maturity='consolidated' AND retired_at IS NULL AND superseded_by IS NULL
            AND plan_id IS NULL AND run_id IS NULL AND kind NOT IN ('changelog','runtime_proposal')";
 
+#[derive(Debug, sqlx::FromRow, Serialize)]
+pub struct RuntimeEntry {
+    #[sqlx(rename = "knowledge_id")]
+    pub id: Uuid,
+    pub updated_at: NaiveDateTime,
+    pub series_id: Uuid,
+    pub applies_to: String,
+    pub applicability_ref: Option<String>,
+    pub source_kind: Option<String>,
+    pub source_ref: Option<String>,
+    pub source_revision: Option<String>,
+    pub change_reason: Option<String>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub valid_from: Option<NaiveDateTime>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub valid_until: Option<NaiveDateTime>,
+    pub confirmed_by: Option<Uuid>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub confirmed_at: Option<NaiveDateTime>,
+}
+
 /// Run both runtime queries in the caller's repeatable-read snapshot.
 pub async fn runtime_manifest(
     conn: &mut PgConnection,
     workspace: Uuid,
     scope: Scope<'_>,
-) -> Result<Vec<(Uuid, NaiveDateTime)>, Error> {
+) -> Result<Vec<RuntimeEntry>, Error> {
     let (scope, project) = scope.parts();
     Ok(sqlx::query_as(&format!(
-        "SELECT knowledge_id, updated_at {RUNTIME_ROWS} ORDER BY knowledge_id"
+        "SELECT knowledge_id, updated_at, series_id, applies_to, applicability_ref,
+                source_kind, source_ref, source_revision, change_reason,
+                valid_from, valid_until, confirmed_by, confirmed_at
+         {RUNTIME_ROWS} ORDER BY knowledge_id"
     ))
     .bind(workspace)
     .bind(scope)
